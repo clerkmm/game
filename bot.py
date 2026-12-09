@@ -230,7 +230,7 @@ def on_message(m):
         send(chat, f"🔢 <code>{text}</code> = <b>{ans}</b>", thread=thread, reply_to=mid)
 
 
-# ---------- server ----------
+# ---------- server (Polling by default for 100% reliability) ----------
 UPDATES = queue.Queue(maxsize=1000)
 
 
@@ -244,7 +244,7 @@ def worker():
             log.exception("update failed")
 
 
-def make_handler(secret):
+def make_health_handler():
     class H(BaseHTTPRequestHandler):
         timeout = 15
 
@@ -256,23 +256,8 @@ def make_handler(secret):
                 self.wfile.write(body)
 
         def do_GET(self):
-            self.reply(200, b"Fee bot is running")
+            self.reply(200, b"Fee bot is running (polling mode)")
         do_HEAD = do_GET
-
-        def do_POST(self):
-            given = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-            if self.path != "/webhook" or not hmac.compare_digest(given.encode(), secret.encode()):
-                return self.reply(403)
-            try:
-                n = int(self.headers.get("Content-Length", "0"))
-                if not 0 < n <= 1_000_000:
-                    return self.reply(400)
-                UPDATES.put_nowait(json.loads(self.rfile.read(n)))
-            except ValueError:
-                return self.reply(400)
-            except queue.Full:
-                return self.reply(503)
-            self.reply(200)
 
         def log_message(self, *a):
             pass
@@ -294,30 +279,27 @@ def main():
                                    {"command": "start", "description": "About this bot"}])
     allowed = ["message"]
     threading.Thread(target=worker, daemon=True).start()
-    url = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
-    if url:
-        secret = hashlib.sha256(("hook:" + token).encode()).hexdigest()
-        server = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), make_handler(secret))
-        if not api("setWebhook", url=url + "/webhook", secret_token=secret, allowed_updates=allowed):
-            raise SystemExit("setWebhook failed.")
-        log.info("@%s running with webhook", BOT_USERNAME)
-        server.serve_forever()
-    else:
-        api("deleteWebhook")
-        log.info("@%s running with polling", BOT_USERNAME)
-        offset = None
-        while True:
-            try:
-                data = SESSION.post(BASE + "getUpdates", json={"timeout": 30, "offset": offset, "allowed_updates": allowed}, timeout=40).json()
-                ups = data.get("result") if data.get("ok") else None
-            except (requests.RequestException, ValueError):
-                ups = None
-            if ups is None:
-                time.sleep(3)
-                continue
-            for u in ups:
-                offset = u["update_id"] + 1
-                UPDATES.put(u)
+
+    # Clear webhook and use robust Long Polling + Health Check server for Render port binding
+    api("deleteWebhook", drop_pending_updates=True)
+    port = int(os.environ.get("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), make_health_handler())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("@%s running with long polling and health check on port %d", BOT_USERNAME, port)
+
+    offset = None
+    while True:
+        try:
+            data = SESSION.post(BASE + "getUpdates", json={"timeout": 30, "offset": offset, "allowed_updates": allowed}, timeout=40).json()
+            ups = data.get("result") if data.get("ok") else None
+        except (requests.RequestException, ValueError):
+            ups = None
+        if ups is None:
+            time.sleep(3)
+            continue
+        for u in ups:
+            offset = u["update_id"] + 1
+            UPDATES.put(u)
 
 
 if __name__ == "__main__":

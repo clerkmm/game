@@ -1,4 +1,4 @@
-"""Gamers Escrow fee calculator bot. Command: /f80  (also /f 80, /f80@botname)."""
+"""Gamers Escrow fee calculator bot & Math calculator. Command: /f80, and direct math like 40+30."""
 import hashlib
 import hmac
 import json
@@ -8,6 +8,8 @@ import queue
 import re
 import threading
 import time
+import ast
+import operator
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,7 +21,6 @@ log = logging.getLogger("fees")
 # ===================== EDIT HERE =====================
 TEAM_LINK = "https://t.me/GAMER_ESCROW_TEAM"
 # (highest amount in this tier, fee). ("flat", Rs) or ("pct", percent) or None = not set yet.
-# Amounts up to and including the first number use that fee.
 TIERS = [
     (100,   ("flat", "3")),
     (500,   ("flat", "7")),
@@ -45,7 +46,7 @@ def api(method, **params):
     try:
         data = SESSION.post(BASE + method, json=params, timeout=20).json()
     except (requests.RequestException, ValueError) as e:
-        log.warning("%s: network error (%s)", method, type(e).__name__)   # never log the URL: it holds the token
+        log.warning("%s: network error (%s)", method, type(e).__name__)
         return None
     if data.get("ok"):
         return data["result"]
@@ -103,7 +104,6 @@ def send(chat_id, text, rows=None, thread=None, reply_to=None):
                 link_preview_options={"is_disabled": True})
     if POOL and api("sendMessage", text=fancy(text), reply_markup={"inline_keyboard": fancy_rows(rows)} if rows else None, **base):
         return
-    # premium emoji refused (bot owner needs Telegram Premium): send normal emoji
     api("sendMessage", text=text, reply_markup={"inline_keyboard": rows} if rows else None, **base)
 
 
@@ -131,44 +131,103 @@ def money(d):
 CMD = re.compile(r"^/f(?:@(\w+))?\s*(?:rs\.?|inr|₹)?\s*([\d,]*\.?\d+)\s*(?:rs\.?|inr|₹)?\s*(?:@(\w+))?\s*$", re.I)
 BARE = re.compile(r"^/f(?:@(\w+))?\s*$", re.I)
 
-START = ("👋 <b>Hi, I am Gamers Escrow Fees Calculator Bot!</b>\n\n"
-         "💎 I tell you the escrow fee for any deal amount, instantly.\n\n"
-         "✍️ <b>How to use:</b> send <code>/f</code> and the amount\n"
-         "🎯 Example: <code>/f80</code> or <code>/f 2500</code>\n\n"
+START = ("👋 <b>Hi, I am Gamers Escrow Fees & Math Calculator Bot!</b>\n\n"
+         "💎 I tell you the escrow fee for any deal amount, or calculate math instantly.\n\n"
+         "✍️ <b>How to use:</b>\n"
+         "• Escrow Fee: <code>/f80</code> or <code>/f 2500</code>\n"
+         "• Math Calculation: <code>40+30</code>, <code>500*2</code>, etc.\n\n"
          "🛡 Trusted escrow by @GAMER_ESCROW_TEAM")
 START_ROWS = [[{"text": "🛡 Gamers Escrow Team", "url": TEAM_LINK, "style": "primary"}]]
 
 
+# ---------- math calculation logic ----------
+op_map = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def safe_eval(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    elif isinstance(node, ast.Num):
+        return node.n
+    elif isinstance(node, ast.BinOp):
+        op_type = type(node.op)
+        if op_type in op_map:
+            left = safe_eval(node.left)
+            right = safe_eval(node.right)
+            return op_map[op_type](left, right)
+    elif isinstance(node, ast.UnaryOp):
+        op_type = type(node.op)
+        if op_type in op_map:
+            operand = safe_eval(node.operand)
+            return op_map[op_type](operand)
+    raise ValueError("Unsupported operation")
+
+
+def evaluate_math(expr):
+    expr = expr.strip()
+    if not re.fullmatch(r"[0-9\.\+\-\*\/\(\)\s]+", expr):
+        return None
+    if not re.search(r"[\+\-\*\/]", expr):
+        return None
+    try:
+        tree = ast.parse(expr, mode='eval')
+        result = safe_eval(tree.body)
+        if isinstance(result, float):
+            if result.is_integer():
+                result = int(result)
+            else:
+                result = round(result, 4)
+        return result
+    except Exception:
+        return None
+
+
 def on_message(m):
     text = (m.get("text") or "").strip()
-    if not text.startswith("/") or m.get("from", {}).get("is_bot"):
+    if not text or m.get("from", {}).get("is_bot"):
         return
     chat, thread = m["chat"]["id"], m.get("message_thread_id") if m.get("is_topic_message") else None
     mid = m["message_id"]
-    head = text.split()[0][1:]
-    name, _, mention = head.partition("@")
-    if mention and mention.lower() != BOT_USERNAME.lower():
-        return
-    if name.lower() in ("start", "help"):
-        return send(chat, START, START_ROWS, thread)
-    found = CMD.fullmatch(text)
-    if found:
-        for who in (found.group(1), found.group(3)):
-            if who and who.lower() != BOT_USERNAME.lower():
-                return
-        try:
-            amount = Decimal(found.group(2).replace(",", ""))
-        except InvalidOperation:
+
+    # Check if command
+    if text.startswith("/"):
+        head = text.split()[0][1:]
+        name, _, mention = head.partition("@")
+        if mention and mention.lower() != BOT_USERNAME.lower():
             return
-        if amount <= 0 or amount > Decimal("1000000000000"):
-            return send(chat, "❗ Send a valid amount, like <code>/f80</code>", thread=thread, reply_to=mid)
-        fee = fee_for(amount)
-        shown = money(amount)
-        if fee is None:
-            return send(chat, f"⚠️ ₹{shown} = fee not set for this amount yet. Ask the admin.", thread=thread, reply_to=mid)
-        return send(chat, f"💰 ₹{shown} = ₹{money(fee)} 💸", thread=thread, reply_to=mid)
-    if BARE.fullmatch(text) or re.match(r"(?i)^/f\b", text) or re.match(r"(?i)^/f\d", text):
-        send(chat, "❗ Send the amount like this: <code>/f80</code>", thread=thread, reply_to=mid)
+        if name.lower() in ("start", "help"):
+            return send(chat, START, START_ROWS, thread)
+        found = CMD.fullmatch(text)
+        if found:
+            for who in (found.group(1), found.group(3)):
+                if who and who.lower() != BOT_USERNAME.lower():
+                    return
+            try:
+                amount = Decimal(found.group(2).replace(",", ""))
+            except InvalidOperation:
+                return
+            if amount <= 0 or amount > Decimal("1000000000000"):
+                return send(chat, "❗ Send a valid amount, like <code>/f80</code>", thread=thread, reply_to=mid)
+            fee = fee_for(amount)
+            shown = money(amount)
+            if fee is None:
+                return send(chat, f"⚠️ ₹{shown} = fee not set for this amount yet. Ask the admin.", thread=thread, reply_to=mid)
+            return send(chat, f"💰 ₹{shown} = ₹{money(fee)} 💸", thread=thread, reply_to=mid)
+        if BARE.fullmatch(text) or re.match(r"(?i)^/f\b", text) or re.match(r"(?i)^/f\d", text):
+            send(chat, "❗ Send the amount like this: <code>/f80</code>", thread=thread, reply_to=mid)
+        return
+
+    # Check if direct math calculation (e.g. 40+30, 50*2)
+    ans = evaluate_math(text)
+    if ans is not None:
+        send(chat, f"🔢 <code>{text}</code> = <b>{ans}</b>", thread=thread, reply_to=mid)
 
 
 # ---------- server ----------

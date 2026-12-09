@@ -1,4 +1,4 @@
-"""Gamers Escrow fee calculator bot. Command: /f80  (also /f 80, /f80@botname)."""
+"""Gamers Escrow fee calculator bot. Command: /f80, /famnt 80 (also /f 80, /f80@botname)."""
 import hashlib
 import hmac
 import json
@@ -21,7 +21,6 @@ log = logging.getLogger("fees")
 # ===================== EDIT HERE =====================
 TEAM_LINK = "https://t.me/GAMER_ESCROW_TEAM"
 # (highest amount in this tier, fee). ("flat", Rs) or ("pct", percent) or None = not set yet.
-# Amounts up to and including the first number use that fee.
 TIERS = [
     (100,   ("flat", "3")),
     (500,   ("flat", "7")),
@@ -47,7 +46,7 @@ def api(method, **params):
     try:
         data = SESSION.post(BASE + method, json=params, timeout=20).json()
     except (requests.RequestException, ValueError) as e:
-        log.warning("%s: network error (%s)", method, type(e).__name__)   # never log the URL: it holds the token
+        log.warning("%s: network error (%s)", method, type(e).__name__)
         return None
     if data.get("ok"):
         return data["result"]
@@ -105,7 +104,6 @@ def send(chat_id, text, rows=None, thread=None, reply_to=None):
                 link_preview_options={"is_disabled": True})
     if POOL and api("sendMessage", text=fancy(text), reply_markup={"inline_keyboard": fancy_rows(rows)} if rows else None, **base):
         return
-    # premium emoji refused (bot owner needs Telegram Premium): send normal emoji
     api("sendMessage", text=text, reply_markup={"inline_keyboard": rows} if rows else None, **base)
 
 
@@ -130,13 +128,13 @@ def money(d):
     return s
 
 
-CMD = re.compile(r"^/f(?:@(\w+))?\s*(?:rs\.?|inr|₹)?\s*([\d,]*\.?\d+)\s*(?:rs\.?|inr|₹)?\s*(?:@(\w+))?\s*$", re.I)
-BARE = re.compile(r"^/f(?:@(\w+))?\s*$", re.I)
+CMD = re.compile(r"^/(?:f|famnt)(?:@(\w+))?\s*(?:rs\.?|inr|₹)?\s*([\d,]*\.?\d+)\s*(?:rs\.?|inr|₹)?\s*(?:@(\w+))?\s*$", re.I)
+BARE = re.compile(r"^/(?:f|famnt)(?:@(\w+))?\s*$", re.I)
 
 START = ("👋 <b>Hi, I am Gamers Escrow Fees Calculator Bot!</b>\n\n"
-         "💎 I tell you the escrow fee for any deal amount, instantly.\n\n"
-         "✍️ <b>How to use:</b> send <code>/f</code> and the amount\n"
-         "🎯 Example: <code>/f80</code> or <code>/f 2500</code>\n\n"
+         "💎 I tell you the escrow fee and total for any deal amount, instantly.\n\n"
+         "✍️ <b>How to use:</b> send <code>/f</code> or <code>/famnt</code> and the amount\n"
+         "🎯 Example: <code>/f80</code> or <code>/famnt 2500</code>\n\n"
          "🛡 Trusted escrow by @GAMER_ESCROW_TEAM")
 START_ROWS = [[{"text": "🛡 Gamers Escrow Team", "url": TEAM_LINK, "style": "primary"}]]
 
@@ -176,19 +174,24 @@ def on_message(m):
         shown = money(amount)
         if fee is None:
             return send(chat, f"⚠️ ₹{shown} = fee not set for this amount yet. Ask the admin.", thread=thread, reply_to=mid)
-        return send(chat, f"💰 ₹{shown} = ₹{money(fee)} 💸", thread=thread, reply_to=mid)
-    expr = re.sub(r"^/f(?:@\w+)?\s*", "", text, flags=re.I)
-    if expr and not found:                           # /f 40+30 -> fee of the result
+        total = amount + fee
+        return send(chat, f"💰 ₹{shown} + ₹{money(fee)} = ₹{money(total)} 💸", thread=thread, reply_to=mid)
+    
+    expr = re.sub(r"^/(?:f|famnt)(?:@\w+)?\s*", "", text, flags=re.I)
+    if expr and not found:                           # /f 40+30 -> amount + fee = total
         try:
             done = try_calc(expr.replace("@" + BOT_USERNAME, ""))
         except CalcError as e:
             return send(chat, f"❗ {e}", thread=thread, reply_to=mid)
         if done and done[1] > 0:
-            fee = fee_for(done[1])
+            amount = done[1]
+            fee = fee_for(amount)
             if fee is not None:
-                return send(chat, f"💰 ₹{fmt(done[1])} = ₹{money(fee)} 💸", thread=thread, reply_to=mid)
-    if BARE.fullmatch(text) or re.match(r"(?i)^/f\b", text) or re.match(r"(?i)^/f\d", text):
-        send(chat, "❗ Send the amount like this: <code>/f80</code>", thread=thread, reply_to=mid)
+                total = amount + fee
+                return send(chat, f"💰 ₹{money(amount)} + ₹{money(fee)} = ₹{money(total)} 💸", thread=thread, reply_to=mid)
+    
+    if BARE.fullmatch(text) or re.match(r"(?i)^/(?:f|famnt)\b", text) or re.match(r"(?i)^/(?:f|famnt)\d", text):
+        send(chat, "❗ Send the amount like this: <code>/f80</code> or <code>/famnt 80</code>", thread=thread, reply_to=mid)
 
 
 # ---------- server ----------
@@ -251,7 +254,8 @@ def main():
         raise SystemExit("getMe failed: check BOT_TOKEN.")
     BOT_USERNAME = me["username"]
     load_emoji()
-    api("setMyCommands", commands=[{"command": "f", "description": "Fee for an amount, e.g. /f80"},
+    api("setMyCommands", commands=[{"command": "f", "description": "Fee & total for an amount, e.g. /f80"},
+                                   {"command": "famnt", "description": "Fee & total for an amount, e.g. /famnt 80"},
                                    {"command": "start", "description": "About this bot"}])
     allowed = ["message"]
     threading.Thread(target=worker, daemon=True).start()
